@@ -1,0 +1,203 @@
+name: CI
+
+# Runs on every push and pull request.
+# Proves the whole app works end-to-end: typecheck -> build -> boot -> live API calls.
+#
+# Needs ZERO secrets: it spins up its own throwaway Postgres per run.
+# Degrades gracefully: generates package-lock.json / .env if either is missing.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Typecheck, build & smoke test
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_db
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Must run BEFORE setup-node(cache: npm): that cache looks for a lockfile
+      # and hard-fails with "Dependencies lock file is not found" if absent.
+      - name: Ensure lockfile exists
+        run: |
+          if [ -f package-lock.json ]; then
+            echo "package-lock.json found"
+          else
+            echo "::warning::package-lock.json missing — generating from package.json"
+            npm install --package-lock-only --no-audit --no-fund
+          fi
+          ls -la package-lock.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Create local .env
+        # Self-healing: works whether or not .env.example was uploaded.
+        run: |
+          if [ -f .env.example ]; then
+            cp .env.example .env
+          else
+            echo "DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app_db" > .env
+          fi
+
+      - name: Push database schema
+        # Explicit flags so changing drizzle.config.json can't break CI.
+        # The service DB is empty, so --force only creates tables.
+        run: >
+          npx drizzle-kit push
+          --dialect postgresql
+          --schema ./src/db/schema.ts
+          --url "$DATABASE_URL"
+          --force
+
+      - name: Generate Next.js route types
+        run: npx next typegen
+
+      - name: Typecheck
+        run: npm exec tsc -- --noEmit --pretty false
+
+      - name: Lint
+        continue-on-error: true
+        run: npm run lint
+
+      - name: Production build
+        run: npm run build
+
+      # IMPORTANT: never pipe `curl` into `head` under `pipefail`.
+      # `head -c N` exits early and curl dies with exit code 23
+      # ("Failed writing body"), failing the whole step even though the
+      # endpoint worked. Instead: curl -> file, THEN inspect the file.
+      - name: Boot server and smoke test
+        run: |
+          set -u
+          set +e
+
+          npm run start > /tmp/next.log 2>&1 &
+          echo $! > /tmp/next.pid
+
+          echo "Waiting for server..."
+          up=0
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:3000/api/health -o /tmp/health.json 2>/dev/null; then
+              echo "Server is up after ${i}s"
+              up=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$up" != "1" ]; then
+            echo "::error::Server did not become healthy within 60s"
+            echo "::group::next.log"
+            cat /tmp/next.log 2>/dev/null
+            echo "::endgroup::"
+            exit 1
+          fi
+
+          fail=0
+
+          # check_get NAME URL OUTFILE  -> records HTTP code + byte size
+          check_get() {
+            name="$1"; url="$2"; out="$3"
+            code=$(curl -sS --max-time 40 -o "$out" -w "%{http_code}" "$url")
+            bytes=$(wc -c < "$out" 2>/dev/null | tr -d ' ')
+            echo "[$name] HTTP $code — ${bytes:-0} bytes"
+            if [ "$code" != "200" ]; then
+              echo "::error::[$name] expected HTTP 200, got $code"
+              fail=1
+            fi
+          }
+
+          check_get "health" "http://127.0.0.1:3000/api/health" /tmp/health.json
+          echo "  health body: $(cat /tmp/health.json)"
+
+          check_get "home" "http://127.0.0.1:3000/" /tmp/home.html
+
+          check_get "rooms" "http://127.0.0.1:3000/api/rooms" /tmp/rooms.json
+          echo "  rooms preview: $(head -c 300 /tmp/rooms.json)"
+
+          check_get "search" \
+            "http://127.0.0.1:3000/api/search?q=daft+punk+get+lucky&source=all" \
+            /tmp/search.json
+          echo "  search preview: $(head -c 300 /tmp/search.json)"
+
+          # Validate the search response shape and summarize providers.
+          node -e '
+            const fs = require("fs");
+            try {
+              const d = JSON.parse(fs.readFileSync("/tmp/search.json", "utf8"));
+              const n = Array.isArray(d.results) ? d.results.length : -1;
+              const srcs = [...new Set((d.results || []).map((r) => r.source))];
+              console.log("  search query=" + JSON.stringify(d.query) +
+                " results=" + n + " sources=[" + srcs.join(",") + "]");
+              if (n < 0) { console.error("results array missing"); process.exit(2); }
+            } catch (e) {
+              console.error("search response was not valid JSON:", e.message);
+              process.exit(2);
+            }
+          '
+          if [ $? -ne 0 ]; then
+            echo "::error::Search response validation failed"
+            fail=1
+          fi
+
+          if [ "$fail" != "0" ]; then
+            echo "::group::next.log (tail)"
+            tail -n 80 /tmp/next.log 2>/dev/null
+            echo "::endgroup::"
+            exit 1
+          fi
+
+          echo "All smoke checks passed."
+
+      - name: Server log on failure
+        if: failure()
+        run: |
+          if [ -f /tmp/next.log ]; then
+            echo "::group::next.log"
+            cat /tmp/next.log
+            echo "::endgroup::"
+          else
+            echo "No /tmp/next.log — failure happened before/around boot."
+          fi
+
+      - name: Stop server
+        if: always()
+        run: kill "$(cat /tmp/next.pid 2>/dev/null)" 2>/dev/null || true
